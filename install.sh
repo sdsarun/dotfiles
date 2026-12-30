@@ -1,26 +1,22 @@
 #!/usr/bin/env bash
+# Links the configs in this repo into $HOME, or removes those links again.
+# Must keep working on bash 3.2, the version macOS ships. Test: python3 test.py
+
+# `sh install.sh` is dash on many Linux systems, so switch to bash.
+[ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
+unset CDPATH
 
-DOTVERSE="${DOTVERSE:-$HOME/.dotverse}"
-CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
+die() { printf 'install.sh: %s\n' "$1" >&2; exit "${2:-1}"; }
 
-YES=false
-MODE=install
-for arg in "$@"; do
-  case "$arg" in
-    -y|--yes) YES=true ;;
-    --unlink) MODE=unlink ;;
-  esac
-done
+[[ "${HOME:-}" == /* && -d "$HOME" ]] || die 'HOME is not set to a folder'
+[[ "$EUID" != 0 || -z "${SUDO_USER:-}" ]] || die 'run this without sudo'
 
-# ── Colors ────────────────────────────────────────────────────────────────────
+# XDG paths must be absolute; anything else is ignored.
+CONFIG="${XDG_CONFIG_HOME:-}"
+[[ "$CONFIG" == /* ]] || CONFIG="$HOME/.config"
 
-if [[ -t 1 ]]; then
-  BOLD=$'\033[1m'; DIM=$'\033[2m'; RESET=$'\033[0m'
-  CYAN=$'\033[36m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'
-else
-  BOLD=''; DIM=''; RESET=''; CYAN=''; GREEN=''; YELLOW=''
-fi
+SCRIPT_PATH="${BASH_SOURCE[0]:-}" # empty when piped into bash
 
 # ── Symlink table ─────────────────────────────────────────────────────────────
 # Format: "repo_subpath|target_path"
@@ -30,9 +26,6 @@ SYMLINKS=(
   "zsh/.zshrc|$HOME/.zshrc"
   "tmux/.tmux.conf|$HOME/.tmux.conf"
   "wezterm/.wezterm.lua|$HOME/.wezterm.lua"
-)
-
-DARWIN_SYMLINKS=(
   "nvim|$CONFIG/nvim"
 )
 
@@ -46,31 +39,89 @@ LINUX_SYMLINKS=(
   "ghostty/config.ghostty|$CONFIG/ghostty/config.ghostty"
 )
 
-# Tools that were removed — prompts user to clean up stale symlinks.
-# Format: "target_path|description"
+# Links that older versions of this script created. The next install or unlink
+# removes them, but only if they still point into this repo.
 DEPRECATED_SYMLINKS=(
-  "$CONFIG/ghostty/config|Ghostty legacy config path (now config.ghostty)"
+  "$CONFIG/ghostty/config"
 )
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-expand_path() {
-  local path="$1"
-  path="${path/#\~/$HOME}"
-  path="${path//\$\{HOME\}/$HOME}"
-  path="${path//\$HOME/$HOME}"
-  printf '%s' "$path"
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; RESET=$'\033[0m'
+  CYAN=$'\033[36m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'
+else
+  BOLD=''; DIM=''; RESET=''; CYAN=''; GREEN=''; YELLOW=''
+fi
+
+usage() {
+  cat <<'USAGE'
+Usage: ./install.sh [--unlink] [--yes]
+
+  (no options)   choose configs interactively
+  --unlink       remove links instead of creating them (alias: --uninstall)
+  -y, --yes      apply to every config without asking
+  -h, --help     show this help
+
+Real files and folders are never deleted or replaced. If one is in the way, it
+is kept and reported. Unlinking only removes links to this repo's files.
+USAGE
 }
 
+# Shows $HOME as ~.
+short_path() {
+  case "$1" in
+    "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# The folder this script is in, even when started through a symlink.
+script_dir() {
+  local path="$SCRIPT_PATH" link
+
+  if [[ -z "$path" ]]; then
+    printf '%s' "$HOME/.dotverse"
+    return
+  fi
+  while [[ -L "$path" ]]; do
+    link="$(readlink "$path")"
+    [[ "$link" == /* ]] || link="$(dirname "$path")/$link"
+    path="$link"
+  done
+  cd "$(dirname "$path")" && pwd
+}
+
+SAVED_STTY=''
+CLONE_TMP=''
+
+# Runs on every exit, so neither the terminal nor a half-made clone is left over.
+cleanup() {
+  close_screen
+  if [[ -n "$CLONE_TMP" ]]; then
+    rm -rf "$CLONE_TMP"
+    CLONE_TMP=''
+  fi
+}
+
+# ── Links ─────────────────────────────────────────────────────────────────────
+
+# linked   a symlink to our file
+# missing  nothing there
+# foreign  a symlink to something else, possibly broken
+# blocked  a real file or folder
+# inside   our own file, reached through a symlinked parent folder
 link_state() {
   local source="$1" target="$2"
 
   if [[ -L "$target" ]]; then
-    if [[ "$(readlink "$target")" == "$source" ]]; then
+    if [[ "$(readlink "$target")" == "$source" || "$target" -ef "$source" ]]; then
       printf 'linked'
     else
       printf 'foreign'
     fi
+  elif [[ "$target" -ef "$source" ]]; then
+    printf 'inside'
   elif [[ -e "$target" ]]; then
     printf 'blocked'
   else
@@ -78,737 +129,543 @@ link_state() {
   fi
 }
 
-link_config() {
-  local source="$1" target="$2"
-  local name="${source##*/}"
-  local state
+# Works out what MODE can do with a config. Sets:
+#   KIND      can (selectable), done, problem or none
+#   TEXT      what will happen, or why nothing can
+#   TEXT_OFF  the same for a selectable row that is not selected
+inspect() {
+  local source="$1" target="$2" state what='file' link='link to'
 
   state="$(link_state "$source" "$target")"
-
-  mkdir -p "$(dirname "$target")"
-  if [[ "$state" == linked ]]; then
-    printf "  ${DIM}◇  %-18s  already linked${RESET}\n" "$name"
-  else
-    [[ -d "$target" && ! -L "$target" ]] && rm -rf "$target"
-    ln -sf "$source" "$target"
-    printf "  ${GREEN}◆${RESET}  %-18s  ${DIM}→ %s${RESET}\n" "$name" "$target"
-  fi
-}
-
-unlink_config() {
-  local source="$1" target="$2" name="$3"
-  local state
-
-  state="$(link_state "$source" "$target")"
-  case "$state" in
-    linked)
-      rm "$target"
-      printf "  ${GREEN}◆${RESET}  %-18s  ${DIM}unlinked${RESET}\n" "$name"
-      ;;
-    missing)
-      printf "  ${DIM}◇  %-18s  not linked${RESET}\n" "$name"
-      ;;
-    foreign)
-      printf "  ${YELLOW}▲${RESET}  %-18s  ${DIM}skipped: different symlink${RESET}\n" "$name"
-      ;;
-    blocked)
-      printf "  ${YELLOW}▲${RESET}  %-18s  ${DIM}skipped: existing path${RESET}\n" "$name"
-      ;;
-  esac
-}
-
-# Populated by pick_symlinks; avoids process substitution so the picker can
-# write directly to the terminal.
-_SELECTED=()
-_PICKER_CANCELLED=false
-_PICKER_ENTRIES=()
-_PICKER_SELECTION=()
-_PICKER_MODE=install
-_PICKER_CUR=0
-_PICKER_VIEW_START=0
-_PICKER_VIEW_END=0
-_PICKER_MAX_ROWS=0
-_PICKER_COLS=0
-_PICKER_LINES=0
-_PICKER_RENDER_ROWS=0
-_PICKER_ALT_SCREEN=false
-_PICKER_STTY=''
-
-terminal_cols() {
-  local cols
-
-  cols=''
-  if command -v tput >/dev/null 2>&1; then
-    cols="$(tput cols 2>/dev/null || true)"
-  fi
-  cols="${cols:-${COLUMNS:-80}}"
-  [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
-  ((cols < 32)) && cols=32
-  printf '%s' "$cols"
-}
-
-terminal_lines() {
-  local lines
-
-  lines=''
-  if command -v tput >/dev/null 2>&1; then
-    lines="$(tput lines 2>/dev/null || true)"
-  fi
-  lines="${lines:-${LINES:-24}}"
-  [[ "$lines" =~ ^[0-9]+$ ]] || lines=24
-  ((lines < 8)) && lines=8
-  printf '%s' "$lines"
-}
-
-picker_save_cursor() {
-  if command -v tput >/dev/null 2>&1 && tput sc 2>/dev/null; then
-    return
-  fi
-  printf '\0337'
-}
-
-picker_restore_cursor() {
-  if command -v tput >/dev/null 2>&1 && tput rc 2>/dev/null; then
-    return
-  fi
-  printf '\0338'
-}
-
-picker_hide_cursor() {
-  if command -v tput >/dev/null 2>&1 && tput civis 2>/dev/null; then
-    return
-  fi
-  printf '\033[?25l'
-}
-
-picker_show_cursor() {
-  if command -v tput >/dev/null 2>&1 && tput cnorm 2>/dev/null; then
-    return
-  fi
-  printf '\033[?25h'
-}
-
-picker_enable_input() {
-  local state
-
-  if ! command -v stty >/dev/null 2>&1 || ! state="$(stty -g 2>/dev/null)"; then
-    return
-  fi
-  if stty -echo -icanon min 1 time 0 2>/dev/null; then
-    _PICKER_STTY="$state"
-  fi
-}
-
-picker_restore_input() {
-  if [[ -z "$_PICKER_STTY" ]]; then
-    return
-  fi
-  if ! stty "$_PICKER_STTY" 2>/dev/null; then
-    printf 'Failed to restore terminal input mode.\n' >&2
-  fi
-  _PICKER_STTY=''
-}
-
-picker_cleanup() {
-  picker_restore_input
-  picker_show_cursor
-  picker_exit_screen
-}
-
-picker_abort() {
-  exit 130
-}
-
-picker_quit() {
-  exit 131
-}
-
-picker_suspend() {
-  local mode="$_PICKER_MODE" cur="$_PICKER_CUR"
-
-  picker_cleanup
-  trap - TSTP
-  kill -STOP "$$"
-
-  picker_enter_screen
-  picker_save_cursor
-  picker_hide_cursor
-  picker_enable_input
-  picker_render_prompt
-  picker_render_full "$mode" "$cur"
-  trap 'picker_suspend' TSTP
-}
-
-picker_enter_screen() {
-  _PICKER_ALT_SCREEN=true
-
-  if command -v tput >/dev/null 2>&1 && tput smcup 2>/dev/null; then
-    :
-  else
-    printf '\033[?1049h'
+  [[ -d "$target" ]] && what='folder'
+  if [[ "$state" == foreign ]]; then
+    [[ -e "$target" ]] || link='broken link to'
+    link="$link $(short_path "$(readlink "$target")")"
   fi
 
-  if command -v tput >/dev/null 2>&1 && tput clear 2>/dev/null; then
-    return
-  fi
-  printf '\033[2J\033[H'
-}
-
-picker_exit_screen() {
-  if [[ "$_PICKER_ALT_SCREEN" != true ]]; then
-    return
-  fi
-
-  if command -v tput >/dev/null 2>&1 && tput rmcup 2>/dev/null; then
-    :
-  else
-    printf '\033[?1049l'
-  fi
-  _PICKER_ALT_SCREEN=false
-}
-
-picker_render_prompt() {
-  local cols
-
-  cols="$(terminal_cols)"
-  if ((cols >= 86)); then
-    printf '%s\n' "  ${BOLD}◆${RESET}  ${BOLD}Which configs do you want to manage?${RESET}"
-    printf '%s\n' "     ${DIM}↑/↓ or j/k navigate · space toggle · a all/none · m mode · enter confirm · q quit${RESET}"
-  elif ((cols >= 59)); then
-    printf '%s\n' "  ${BOLD}◆${RESET}  ${BOLD}Which configs do you want to manage?${RESET}"
-    printf '%s\n' "  ${DIM}j/k move · space toggle · a all · m mode · enter · q quit${RESET}"
-  else
-    printf '%s\n' "  ${BOLD}◆${RESET}  ${BOLD}Manage configs${RESET}"
-    printf '%s\n' "  ${DIM}j/k space a m enter q${RESET}"
-  fi
-  printf '\n'
-}
-
-truncate_text() {
-  local text="$1" max="$2"
-  local head_len tail_len
-
-  if ((max <= 0)); then
-    return
-  fi
-  if ((${#text} <= max)); then
-    printf '%s' "$text"
-    return
-  fi
-  if ((max < 5)); then
-    printf '%s' "${text:0:max}"
-    return
-  fi
-
-  head_len=$(( (max - 3 + 1) / 2 ))
-  tail_len=$(( max - 3 - head_len ))
-  printf '%s...%s' "${text:0:head_len}" "${text: -tail_len}"
-}
-
-compact_path() {
-  local path="$1"
-
-  if [[ "$path" == "$HOME" ]]; then
-    printf '~'
-  elif [[ "$path" == "$HOME/"* ]]; then
-    printf '~%s' "${path:${#HOME}}"
-  else
-    printf '%s' "$path"
-  fi
-}
-
-picker_status_label() {
-  case "$1" in
-    linked) printf 'linked' ;;
-    missing) printf 'missing' ;;
-    foreign) printf 'foreign' ;;
-    blocked) printf 'blocked' ;;
-  esac
-}
-
-picker_render_row() {
-  local index="$1" current="$2" selected="$3" cols="$4"
-  local entry="${_PICKER_ENTRIES[$index]}"
-  local src="${entry%%|*}" target="${entry##*|}"
-  local source="$DOTVERSE/$src"
-  local name="${src%%/*}" state status status_color
-  local target_display max_target
-
-  name="$(truncate_text "$name" 10)"
-  state="$(link_state "$source" "$target")"
-  status="$(picker_status_label "$state")"
-  target_display="$(compact_path "$target")"
-  max_target=$((cols - 30 - ${#status}))
-  ((max_target < 1)) && max_target=1
-  target_display="$(truncate_text "$target_display" "$max_target")"
-
-  status_color="$DIM"
-  case "$state" in
-    linked) status_color="$GREEN" ;;
-    foreign|blocked) status_color="$YELLOW" ;;
-  esac
-
-  if ((current)); then
-    if ((selected)); then
-      printf '  %s❯%s %s%s%s  %s%-10s%s  %s  %s[%s]%s\033[K' \
-        "$CYAN" "$RESET" "$GREEN" '◆' "$RESET" "$BOLD" "$name" "$RESET" \
-        "$target_display" "$status_color" "$status" "$RESET"
-    else
-      printf '  %s❯%s %s%s%s  %s%-10s%s  %s  %s[%s]%s\033[K' \
-        "$CYAN" "$RESET" "$DIM" '◇' "$RESET" "$BOLD" "$name" "$RESET" \
-        "$target_display" "$status_color" "$status" "$RESET"
+  TEXT_OFF=''
+  if [[ "$MODE" == install ]]; then
+    if [[ ! -e "$source" ]]; then
+      KIND=problem; TEXT="missing from repo"
+      return
     fi
-  elif ((selected)); then
-    printf '    %s%s%s  %-10s  %s  %s[%s]%s\033[K' \
-      "$GREEN" '◆' "$RESET" "$name" "$target_display" \
-      "$status_color" "$status" "$RESET"
+    case "$state" in
+      linked|inside) KIND=done; TEXT='already linked' ;;
+      missing) KIND=can; TEXT='will link'; TEXT_OFF='skip' ;;
+      foreign) KIND=can; TEXT="will replace a $link"; TEXT_OFF='skip' ;;
+      blocked) KIND=problem; TEXT="can't link: a real $what is already there" ;;
+    esac
   else
-    printf '    %s%s%s  %-10s  %s  %s[%s]%s\033[K' \
-      "$DIM" '◇' "$RESET" "$name" "$target_display" \
-      "$status_color" "$status" "$RESET"
+    case "$state" in
+      linked) KIND=can; TEXT='will remove link'; TEXT_OFF='keep' ;;
+      missing) KIND=none; TEXT='not linked' ;;
+      foreign) KIND=none; TEXT="not ours: $link" ;;
+      blocked) KIND=none; TEXT="not ours: a real $what" ;;
+      inside) KIND=none; TEXT='kept: its parent folder is the link' ;;
+    esac
   fi
 }
 
-picker_calculate_view_start() {
-  local cur="$1" count="$2" max_rows="$3" view_start=0
+# Links target to source. On failure sets ERROR and puts an old link back.
+make_link() {
+  local source="$1" target="$2" old='' parent
 
-  if ((count > max_rows)); then
-    view_start=$((cur - max_rows / 2))
-    ((view_start < 0)) && view_start=0
-    ((view_start > count - max_rows)) && view_start=$((count - max_rows))
+  parent="$(dirname "$target")"
+  if ! mkdir -p "$parent" 2>/dev/null; then
+    ERROR="could not create the folder $(short_path "$parent")"
+    return 1
   fi
-  printf '%s' "$view_start"
-}
-
-picker_selected_count() {
-  local count=0 i
-
-  for i in "${!_PICKER_SELECTION[@]}"; do
-    (( _PICKER_SELECTION[$i] == 1 )) && count=$((count + 1))
-  done
-  printf '%s' "$count"
-}
-
-picker_render_frame_line() {
-  local row="$1" mode="$2" cur="$3" cols="$4"
-  local mode_label mode_color selected_count index
-
-  case "$row" in
-    0)
-      if [[ "$mode" == unlink ]]; then
-        mode_label='Unlink managed symlinks'
-        mode_color="$YELLOW"
-      else
-        mode_label='Install symlinks'
-        mode_color="$GREEN"
-      fi
-      if ((cols < 50)); then
-        printf '  %sMode: %s%s%s  %s[m]%s' \
-          "$BOLD" "$mode_color" "${mode_label%% *}" "$RESET" "$DIM" "$RESET"
-      else
-        printf '  %sMode: %s%s%s  %s[m] switch mode%s' \
-          "$BOLD" "$mode_color" "$mode_label" "$RESET" "$DIM" "$RESET"
-      fi
-      ;;
-    1)
-      selected_count="$(picker_selected_count)"
-      printf '  %sSelected: %d/%d%s' \
-        "$DIM" "$selected_count" "${#_PICKER_ENTRIES[@]}" "$RESET"
-      ;;
-    2)
-      if (( _PICKER_VIEW_START > 0 )); then
-        printf '  %s... more above ...%s' "$DIM" "$RESET"
-      fi
-      ;;
-    *)
-      if ((row >= 3 && row < 3 + _PICKER_MAX_ROWS)); then
-        index=$((_PICKER_VIEW_START + row - 3))
-        if ((index < _PICKER_VIEW_END)); then
-          picker_render_row "$index" "$((index == cur))" "${_PICKER_SELECTION[$index]}" "$cols"
-        fi
-      elif ((row == 3 + _PICKER_MAX_ROWS)) && (( _PICKER_VIEW_END < ${#_PICKER_ENTRIES[@]} )); then
-        printf '  %s... more below ...%s' "$DIM" "$RESET"
-      fi
-      ;;
-  esac
-}
-
-picker_move_to_row() {
-  local row="$1"
-
-  picker_restore_cursor
-  if ((row > 0)); then
-    printf '\033[%dB' "$row"
-  fi
-  printf '\r'
-}
-
-picker_clear_row() {
-  printf '\033[2K\r'
-}
-
-picker_render_full() {
-  local mode="$1" cur="$2"
-  local cols lines max_rows view_start view_end new_rows rows_to_clear row
-
-  cols="$(terminal_cols)"
-  lines="$(terminal_lines)"
-  max_rows=$((lines - 8))
-  ((max_rows < 1)) && max_rows=1
-  view_start="$(picker_calculate_view_start "$cur" "${#_PICKER_ENTRIES[@]}" "$max_rows")"
-  view_end=$((view_start + max_rows))
-  ((view_end > ${#_PICKER_ENTRIES[@]})) && view_end=${#_PICKER_ENTRIES[@]}
-  new_rows=$((max_rows + 4))
-  rows_to_clear=$new_rows
-  ((rows_to_clear < _PICKER_RENDER_ROWS)) && rows_to_clear=$_PICKER_RENDER_ROWS
-
-  _PICKER_MODE="$mode"
-  _PICKER_CUR="$cur"
-  _PICKER_VIEW_START="$view_start"
-  _PICKER_VIEW_END="$view_end"
-  _PICKER_MAX_ROWS="$max_rows"
-  _PICKER_COLS="$cols"
-  _PICKER_LINES="$lines"
-  _PICKER_RENDER_ROWS="$new_rows"
-
-  for ((row = 0; row < rows_to_clear; row++)); do
-    picker_move_to_row "$row"
-    picker_clear_row
-    if ((row < new_rows)); then
-      picker_render_frame_line "$row" "$mode" "$cur" "$cols"
+  if [[ -L "$target" ]]; then
+    old="$(readlink "$target")"
+    if ! rm -f "$target" 2>/dev/null; then
+      ERROR="could not replace $(short_path "$target")"
+      return 1
     fi
-  done
-}
-
-picker_update_row() {
-  local index="$1" row
-
-  if ((index < _PICKER_VIEW_START || index >= _PICKER_VIEW_END)); then
-    return
   fi
-  row=$((3 + index - _PICKER_VIEW_START))
-  picker_move_to_row "$row"
-  picker_clear_row
-  picker_render_row "$index" "$((index == _PICKER_CUR))" \
-    "${_PICKER_SELECTION[$index]}" "$_PICKER_COLS"
-}
-
-picker_update_header() {
-  local row="$1"
-
-  picker_move_to_row "$row"
-  picker_clear_row
-  picker_render_frame_line "$row" "$_PICKER_MODE" "$_PICKER_CUR" "$_PICKER_COLS"
-}
-
-picker_update_visible_rows() {
-  local index
-
-  for ((index = _PICKER_VIEW_START; index < _PICKER_VIEW_END; index++)); do
-    picker_update_row "$index"
-  done
-}
-
-picker_clear_rendered_rows() {
-  local row
-
-  for ((row = 0; row < _PICKER_RENDER_ROWS; row++)); do
-    picker_move_to_row "$row"
-    picker_clear_row
-  done
-  picker_restore_cursor
-}
-
-picker_refresh() {
-  local mode="$1" cur="$2" old_cur="$3" action="$4"
-  local cols lines max_rows view_start
-  local layout_changed=false
-
-  cols="$(terminal_cols)"
-  lines="$(terminal_lines)"
-  max_rows=$((lines - 8))
-  ((max_rows < 1)) && max_rows=1
-  view_start="$(picker_calculate_view_start "$cur" "${#_PICKER_ENTRIES[@]}" "$max_rows")"
-
-  if [[ "$action" == mode || "$cols" != "$_PICKER_COLS" || "$lines" != "$_PICKER_LINES" ||
-    "$view_start" != "$_PICKER_VIEW_START" ]]; then
-    layout_changed=true
-  fi
-
-  if [[ "$layout_changed" == true ]]; then
-    picker_render_full "$mode" "$cur"
-    return
-  fi
-
-  _PICKER_MODE="$mode"
-  _PICKER_CUR="$cur"
-  case "$action" in
-    move)
-      if ((old_cur != cur)); then
-        picker_update_row "$old_cur"
-        picker_update_row "$cur"
-      fi
-      ;;
-    toggle)
-      picker_update_header 1
-      picker_update_row "$cur"
-      ;;
-    all)
-      picker_update_header 1
-      picker_update_visible_rows
-      ;;
-  esac
-}
-
-pick_symlinks() {
-  local -a entries=("$@")
-  local n=${#entries[@]} mode="$MODE"
-  local cur=0 old_cur key rest i state action
-  local cancelled=false
-  _SELECTED=()
-  _PICKER_CANCELLED=false
-  _PICKER_ENTRIES=("${entries[@]}")
-  _PICKER_SELECTION=()
-
-  if [[ "$YES" == true || ! -t 0 || ! -t 1 || "${TERM:-}" == dumb ]]; then
-    _SELECTED=("${entries[@]}")
-    return
-  fi
-
-  for i in "${!entries[@]}"; do
-    if [[ "$mode" == unlink ]]; then
-      state="$(link_state "$DOTVERSE/${entries[$i]%%|*}" "${entries[$i]##*|}")"
-      [[ "$state" == linked ]] && _PICKER_SELECTION[i]=1 || _PICKER_SELECTION[i]=0
-    else
-      _PICKER_SELECTION[i]=1
+  if ! ln -s "$source" "$target" 2>/dev/null ||
+    [[ "$(link_state "$source" "$target")" != linked ]]; then
+    ERROR="could not create $(short_path "$target")"
+    if [[ -n "$old" && ! -L "$target" && ! -e "$target" ]]; then
+      ln -s "$old" "$target" 2>/dev/null || ERROR="$ERROR (it linked to $old)"
     fi
+    return 1
+  fi
+}
+
+# ── Results ───────────────────────────────────────────────────────────────────
+
+FAILED=0
+CHANGED_LINES=()
+OTHER_LINES=()
+
+changed() { CHANGED_LINES+=("$(printf '    %s✓%s %-9s  %s' "$GREEN" "$RESET" "$1" "$2")"); }
+kept()    { OTHER_LINES+=("$(printf '    %s- %-9s  %s%s' "$DIM" "$1" "$2" "$RESET")"); }
+problem() {
+  local line extra
+  line="$(printf '    %s!%s %-9s  %s' "$YELLOW" "$RESET" "$1" "$2")"
+  shift 2
+  for extra in "$@"; do
+    line="$line"$'\n'"$(printf '%17s%s' '' "$extra")"
   done
+  OTHER_LINES+=("$line")
+  FAILED=$((FAILED + 1))
+}
 
-  trap 'picker_cleanup' EXIT
-  trap 'picker_abort' INT TERM
-  trap 'picker_quit' QUIT
-  trap 'picker_suspend' TSTP
-  picker_enable_input
-  picker_enter_screen
-  picker_save_cursor
-  picker_hide_cursor
-  picker_render_prompt
-  picker_render_full "$mode" "$cur"
+print_group() {
+  local title="$1"
+  shift
+  (($#)) || return 0
+  printf '\n  %s%s%s\n' "$BOLD" "$title" "$RESET"
+  printf '%s\n' "$@"
+}
 
-  while true; do
-    if [[ -n "$_PICKER_STTY" ]]; then
-      IFS= read -rn1 key || { cancelled=true; break; }
-    else
-      IFS= read -rsn1 key || { cancelled=true; break; }
-    fi
-    old_cur=$cur
-    action=none
+# Applies MODE to every entry whose PICKED flag is set. States are checked again
+# here because files can change while the picker is open.
+apply() {
+  local i entry src source target name old summary
+  local count=0 already=0 skipped=0 kept_count=0 zsh_unlinked=false
 
-    case "$key" in
-      $'\x1b')
-        if [[ -n "$_PICKER_STTY" ]]; then
-          IFS= read -rn2 -t 0.05 rest || rest=''
+  for i in "${!ENTRIES[@]}"; do
+    entry="${ENTRIES[$i]}"
+    src="${entry%%|*}"
+    target="${entry#*|}"
+    source="$DOTVERSE/$src"
+    name="${src%%/*}"
+    inspect "$source" "$target"
+
+    case "$KIND" in
+      done) already=$((already + 1)) ;;
+      problem)
+        if [[ -e "$source" ]]; then
+          problem "$name" "${TEXT#can\'t link: }:" "$(short_path "$target")" \
+            'Move or delete it, then run ./install.sh again.'
         else
-          IFS= read -rsn2 -t 0.05 rest || rest=''
+          problem "$name" "$TEXT: $(short_path "$source")"
         fi
-        case "$rest" in
-          '[A')
-            [[ $cur -gt 0 ]] && cur=$((cur - 1)) || true
-            action=move
-            ;;
-          '[B')
-            [[ $cur -lt $((n-1)) ]] && cur=$((cur + 1)) || true
-            action=move
-            ;;
-        esac
         ;;
-      'k')
-        [[ $cur -gt 0 ]] && cur=$((cur - 1)) || true
-        action=move
-        ;;
-      'j')
-        [[ $cur -lt $((n-1)) ]] && cur=$((cur + 1)) || true
-        action=move
-        ;;
-      ' ')
-        _PICKER_SELECTION[cur]=$((1 - _PICKER_SELECTION[cur]))
-        action=toggle
-        ;;
-      'a'|'A')
-        local any_off=0
-        for v in "${_PICKER_SELECTION[@]}"; do
-          if [[ $v -eq 0 ]]; then any_off=1; break; fi
-        done
-        local nv=$(( any_off ? 1 : 0 ))
-        for i in "${!_PICKER_SELECTION[@]}"; do _PICKER_SELECTION[i]=$nv; done
-        action=all
-        ;;
-      'm'|'M')
-        if [[ "$mode" == unlink ]]; then
-          mode=install
-          for i in "${!_PICKER_SELECTION[@]}"; do _PICKER_SELECTION[i]=1; done
+      none)
+        if [[ "$TEXT" == 'not linked' ]]; then
+          already=$((already + 1))
         else
-          mode=unlink
-          for i in "${!_PICKER_SELECTION[@]}"; do
-            state="$(link_state "$DOTVERSE/${entries[$i]%%|*}" "${entries[$i]##*|}")"
-            [[ "$state" == linked ]] && _PICKER_SELECTION[i]=1 || _PICKER_SELECTION[i]=0
-          done
+          kept "$name" "$TEXT"
+          kept_count=$((kept_count + 1))
         fi
-        action=mode
         ;;
-      ''|$'\n') break ;;
-      'q'|$'\x03')
-        cancelled=true
-        break
+      can)
+        if ((!PICKED[i])); then
+          skipped=$((skipped + 1))
+        elif [[ "$MODE" == install ]]; then
+          old=''
+          if [[ -L "$target" ]]; then old="   (was: $(short_path "$(readlink "$target")"))"; fi
+          if make_link "$source" "$target"; then
+            changed "$name" "$(short_path "$target")$old"
+            count=$((count + 1))
+          else
+            problem "$name" "$ERROR"
+          fi
+        elif rm -f "$target" 2>/dev/null && [[ ! -L "$target" ]]; then
+          changed "$name" "$(short_path "$target")"
+          count=$((count + 1))
+          if [[ "$name" == zsh ]]; then zsh_unlinked=true; fi
+        else
+          problem "$name" "could not remove $(short_path "$target")"
+        fi
         ;;
     esac
-    picker_refresh "$mode" "$cur" "$old_cur" "$action"
   done
+  remove_deprecated
 
-  MODE="$mode"
-  picker_clear_rendered_rows
-  picker_restore_input
-  picker_show_cursor
-  picker_exit_screen
-  trap - EXIT INT TERM QUIT TSTP
-  printf '\n'
-
-  if [[ "$cancelled" == true ]]; then
-    _PICKER_CANCELLED=true
-    printf '  Cancelled.\n\n'
-    return
-  fi
-
-  for i in "${!entries[@]}"; do
-    if [[ ${_PICKER_SELECTION[$i]} -eq 1 ]]; then _SELECTED+=("${entries[$i]}"); fi
-  done
-}
-
-perform_selected_action() {
-  local mode="$1" entry source target name
-
-  for entry in "${_SELECTED[@]}"; do
-    source="$DOTVERSE/${entry%%|*}"
-    target="${entry##*|}"
-    name="${entry%%|*}"
-    name="${name##*/}"
-    if [[ "$mode" == unlink ]]; then
-      unlink_config "$source" "$target" "$name"
-    else
-      link_config "$source" "$target"
-    fi
-  done
-}
-
-cleanup_deprecated() {
-  local target="$1" description="$2"
-
-  [[ ! -L "$target" ]] && return
-
-  printf '\n'
-  printf "  ${YELLOW}▲${RESET}  Deprecated: ${BOLD}%s${RESET}\n" "$target"
-  printf "     ${DIM}%s is no longer managed${RESET}\n" "$description"
-  printf '\n'
-
-  if [[ "$YES" == true ]]; then
-    rm "$target"
-    printf "  ${GREEN}✔${RESET}  Removed: %s\n\n" "$target"
-    return
-  fi
-
-  local confirm
-  read -rp "     Remove it? [y/N] " confirm
-  if [[ "$confirm" =~ ^[Yy]$ ]]; then
-    rm "$target"
-    printf "  ${GREEN}✔${RESET}  Removed: %s\n" "$target"
+  if [[ "$MODE" == install ]]; then
+    print_group 'Linked' "${CHANGED_LINES[@]+"${CHANGED_LINES[@]}"}"
+    print_group 'Not linked' "${OTHER_LINES[@]+"${OTHER_LINES[@]}"}"
+    summary="$count linked"
+    ((already)) && summary="$summary, $already already linked"
   else
-    printf "  ${DIM}–${RESET}  Kept: %s\n" "$target"
+    print_group 'Unlinked' "${CHANGED_LINES[@]+"${CHANGED_LINES[@]}"}"
+    print_group 'Kept' "${OTHER_LINES[@]+"${OTHER_LINES[@]}"}"
+    summary="$count unlinked"
+    ((already)) && summary="$summary, $already not linked"
   fi
-  printf '\n'
+  ((skipped)) && summary="$summary, $skipped skipped"
+  ((kept_count)) && summary="$summary, $kept_count kept"
+  if ((FAILED == 1)); then
+    summary="$summary, 1 needs your attention"
+  elif ((FAILED)); then
+    summary="$summary, $FAILED need your attention"
+  fi
+  if [[ "$MODE" == install ]] && ((already == ${#ENTRIES[@]})); then
+    summary='Everything is already linked'
+  elif [[ "$MODE" == unlink ]] && ((already == ${#ENTRIES[@]})); then
+    summary='Nothing to unlink'
+  fi
+  printf '\n  %s%s%s\n' "$BOLD" "$summary" "$RESET"
+
+  if [[ "$zsh_unlinked" == true && -d "$(zsh_dir)" ]]; then
+    printf '  %soh-my-zsh is still in %s%s\n' "$DIM" "$(short_path "$(zsh_dir)")" "$RESET"
+  fi
 }
 
-ensure_git_clone() {
-  local repo_url="$1" destination="$2" label="$3"
+remove_deprecated() {
+  local target
 
-  if [[ -d "$destination" ]]; then
-    printf "  ${DIM}◇  %-28s  already present${RESET}\n" "$label"
-    return
-  fi
-
-  if ! command -v git >/dev/null 2>&1; then
-    printf 'Cannot clone %s: git is not installed or not in PATH\n' "$label" >&2
-    exit 1
-  fi
-
-  mkdir -p "$(dirname "$destination")"
-  git clone --quiet "$repo_url" "$destination"
-  printf "  ${GREEN}◆${RESET}  %-28s  ${DIM}cloned${RESET}\n" "$label"
+  for target in "${DEPRECATED_SYMLINKS[@]+"${DEPRECATED_SYMLINKS[@]}"}"; do
+    if [[ -L "$target" && "$(readlink "$target")" == "$DOTVERSE"/* ]] &&
+      rm -f "$target" 2>/dev/null; then
+      printf '\n  %sRemoved an old link: %s%s\n' "$DIM" "$(short_path "$target")" "$RESET"
+    fi
+  done
 }
 
-setup_zsh_dependencies() {
-  local zshrc_path="$DOTVERSE/zsh/.zshrc"
-  local zsh_dir=""
+# ── Picker ────────────────────────────────────────────────────────────────────
+# Reads ENTRIES; sets MODE and PICKED. Fails if cancelled.
 
-  if [[ -f "$zshrc_path" ]]; then
-    zsh_dir="$(awk -F'"' '/^export[[:space:]]+ZSH=/{print $2; exit}' "$zshrc_path")"
-    if [[ -z "$zsh_dir" ]]; then
-      zsh_dir="$(awk -F'=' '/^export[[:space:]]+ZSH=/{val=$2; gsub(/^[[:space:]]+/,"",val); gsub(/"/,"",val); print val; exit}' "$zshrc_path")"
+KINDS=()
+TEXTS=()
+TEXTS_OFF=()
+PICKED=()
+CURSOR=0
+KEY=''
+
+# bash 3.2 only accepts whole seconds. This only delays a lone Esc press.
+if ((BASH_VERSINFO[0] >= 4)); then ESC_TIMEOUT=0.1; else ESC_TIMEOUT=1; fi
+
+open_screen() {
+  SAVED_STTY="$(stty -g)"
+  trap '' TSTP
+  # Throw away keys typed before the picker was visible: an early Enter would
+  # otherwise confirm it unseen.
+  stty -echo -icanon min 0 time 0
+  dd bs=1024 count=1 >/dev/null 2>&1 || true
+  stty min 1
+  # Alternate screen, cursor hidden, long lines cut off instead of wrapped.
+  printf '\033[?1049h\033[?25l\033[?7l'
+}
+
+close_screen() {
+  [[ -n "$SAVED_STTY" ]] || return 0
+  printf '\033[?7h\033[?25h\033[?1049l'
+  stty "$SAVED_STTY" || true
+  SAVED_STTY=''
+  trap - TSTP
+}
+
+# Reads the state of every config and selects all that MODE can act on.
+load_rows() {
+  local i entry
+
+  for i in "${!ENTRIES[@]}"; do
+    entry="${ENTRIES[$i]}"
+    inspect "$DOTVERSE/${entry%%|*}" "${entry#*|}"
+    KINDS[i]="$KIND"
+    TEXTS[i]="$TEXT"
+    TEXTS_OFF[i]="$TEXT_OFF"
+    PICKED[i]=0
+    if [[ "$KIND" == can ]]; then PICKED[i]=1; fi
+  done
+}
+
+# How many rows are selectable, and how many of those are selected.
+count_rows() {
+  local i
+  SELECTABLE=0
+  SELECTED=0
+  for i in "${!KINDS[@]}"; do
+    if [[ "${KINDS[$i]}" == can ]]; then SELECTABLE=$((SELECTABLE + 1)); fi
+    SELECTED=$((SELECTED + PICKED[i]))
+  done
+}
+
+draw_row() {
+  local i="$1" name pointer=' ' mark text color="$DIM"
+
+  name="${ENTRIES[$i]%%/*}"
+  name="${name%%|*}"
+  text="${TEXTS[$i]}"
+  case "${KINDS[$i]}" in
+    can)
+      if ((PICKED[i])); then
+        mark="${GREEN}[x]${RESET}"
+        color="$GREEN"
+        [[ "$MODE" == unlink || "$text" == *replace* ]] && color="$YELLOW"
+      else
+        mark='[ ]'
+        text="${TEXTS_OFF[$i]}"
+      fi
+      ;;
+    done) mark=" ${GREEN}✓${RESET} " ;;
+    problem) mark=" ${YELLOW}!${RESET} "; color="$YELLOW" ;;
+    none) mark=" ${DIM}-${RESET} " ;;
+  esac
+  ((i == CURSOR)) && pointer="${CYAN}>${RESET}"
+  printf -v name '%-9s' "$name"
+  ((i == CURSOR)) && name="${BOLD}${name}${RESET}"
+  ROW="  $pointer $mark $name  ${color}${text}${RESET}"
+}
+
+draw() {
+  local eol=$'\033[K\n' out=$'\033[H' size rows cols i first=0 last action other head hint
+  local entry name from to detail full=true n=${#ENTRIES[@]}
+
+  size="$(stty size 2>/dev/null || true)"
+  rows="${size% *}"
+  cols="${size#* }"
+  [[ "$rows" =~ ^[1-9][0-9]*$ ]] || rows=24
+  [[ "$cols" =~ ^[1-9][0-9]*$ ]] || cols=80
+
+  count_rows
+  if [[ "$MODE" == install ]]; then
+    head="${BOLD}${GREEN}[ INSTALL ]${RESET}  ${DIM}unlink${RESET}"
+    hint='Choose what to link into your home folder.'
+    action="link $SELECTED config"
+    other=unlink
+  else
+    head="${DIM}install${RESET}  ${BOLD}${YELLOW}[ UNLINK ]${RESET}"
+    hint="Choose which links to remove. Your configs stay in $(short_path "$DOTVERSE")."
+    action="remove $SELECTED link"
+    other=install
+  fi
+  ((SELECTED == 1)) || action="${action}s"
+  ((SELECTED)) || action='nothing selected'
+  ((SELECTABLE)) || action='nothing to do'
+
+  # Small windows drop the extras, and tiny ones also scroll the list.
+  last=$((n - 1))
+  if ((rows < n + 12)); then
+    full=false
+    if ((rows < n + 3)); then
+      last=$((rows - 4))
+      ((last < 0)) && last=0
+      ((CURSOR > last)) && first=$((CURSOR - last))
+      last=$((first + last))
     fi
   fi
 
-  zsh_dir="${zsh_dir:-$HOME/.oh-my-zsh}"
-  zsh_dir="$(expand_path "$zsh_dir")"
+  [[ "$full" == true ]] && out+="$eol"
+  out+="  ${BOLD}dotverse${RESET}    $head$eol"
+  [[ "$full" == true ]] && out+="$eol  $hint$eol$eol"
+  for ((i = first; i <= last; i++)); do
+    draw_row "$i"
+    out+="$ROW$eol"
+  done
+  if [[ "$full" == true ]]; then
+    entry="${ENTRIES[$CURSOR]}"
+    name="${entry%%/*}"
+    name="${name%%|*}"
+    from="${SHORT_TARGETS[$CURSOR]}"
+    to="${SHORT_SOURCES[$CURSOR]}"
+    detail="  $name:  $from  →  $to"
+    if ((${#detail} > cols)); then
+      detail="  $name:  ${from}${RESET}${eol}  ${DIM}→  $to"
+    fi
+    out+="$eol  ${DIM}${detail#  }${RESET}$eol$eol"
+  fi
+  out+="  ${BOLD}Enter${RESET}  $action$eol"
+  out+="  ${DIM}↑ ↓ move    Space select    A all    M switch to $other    Q quit${RESET}"
+  printf '%s\033[K\033[J' "$out"
+}
 
-  ensure_git_clone "https://github.com/ohmyzsh/ohmyzsh.git" "$zsh_dir" "oh-my-zsh"
-  ensure_git_clone "https://github.com/zsh-users/zsh-autosuggestions.git" \
-    "$zsh_dir/custom/plugins/zsh-autosuggestions" "zsh-autosuggestions"
+# Sets KEY to a name or a character. Fails when input ends.
+read_key() {
+  local char
+
+  # -d '' keeps Enter ($'\n') distinct from keys that send no usable character.
+  IFS= read -rsn1 -d '' KEY || return 1
+  case "$KEY" in
+    $'\n'|$'\r') KEY=enter ;;
+    ' ') KEY=space ;;
+    $'\xe0')
+      # bash 3.2 reads single bytes; Thai characters are three.
+      IFS= read -rsn1 -d '' -t 1 char 2>/dev/null && KEY+="$char"
+      IFS= read -rsn1 -d '' -t 1 char 2>/dev/null && KEY+="$char"
+      ;;
+    $'\033')
+      KEY=esc
+      IFS= read -rsn1 -d '' -t "$ESC_TIMEOUT" char 2>/dev/null || return 0
+      [[ "$char" == '[' || "$char" == O ]] || return 0
+      # Read the whole sequence so its tail is never taken for another key.
+      KEY=unknown
+      while IFS= read -rsn1 -d '' -t 1 char 2>/dev/null; do
+        case "$char" in
+          [0-9\;]) ;;
+          A) KEY=up; break ;;
+          B) KEY=down; break ;;
+          *) break ;;
+        esac
+      done
+      ;;
+  esac
+
+  # The same keys with a Thai keyboard layout active.
+  case "$KEY" in
+    'ฟ') KEY=a ;;
+    'ท') KEY=m ;;
+    'ๆ') KEY=q ;;
+    'า') KEY=k ;;
+    $'\xe0\xb9\x88') KEY=j ;; # mai ek, a combining mark
+  esac
+}
+
+toggle_all() {
+  local i value=1
+
+  count_rows
+  ((SELECTED == SELECTABLE)) && value=0
+  for i in "${!KINDS[@]}"; do
+    if [[ "${KINDS[$i]}" == can ]]; then PICKED[i]=$value; fi
+  done
+}
+
+pick() {
+  local i entry last=$((${#ENTRIES[@]} - 1)) confirmed=false
+
+  SHORT_TARGETS=()
+  SHORT_SOURCES=()
+  for i in "${!ENTRIES[@]}"; do
+    entry="${ENTRIES[$i]}"
+    SHORT_TARGETS[i]="$(short_path "${entry#*|}")"
+    SHORT_SOURCES[i]="$(short_path "$DOTVERSE/${entry%%|*}")"
+  done
+  open_screen
+
+  while draw; read_key; do
+    case "$KEY" in
+      up|k|K)   if ((CURSOR > 0)); then CURSOR=$((CURSOR - 1)); fi ;;
+      down|j|J) if ((CURSOR < last)); then CURSOR=$((CURSOR + 1)); fi ;;
+      space)    if [[ "${KINDS[$CURSOR]}" == can ]]; then PICKED[CURSOR]=$((1 - PICKED[CURSOR])); fi ;;
+      a|A)      toggle_all ;;
+      m|M)
+        if [[ "$MODE" == unlink ]]; then MODE=install; else MODE=unlink; fi
+        load_rows
+        ;;
+      enter)   confirmed=true; break ;;
+      q|Q|esc) break ;;
+    esac
+  done
+  close_screen
+  [[ "$confirmed" == true ]]
+}
+
+# ── Zsh plugins ───────────────────────────────────────────────────────────────
+
+# Where oh-my-zsh lives, from the `export ZSH=...` line in our own .zshrc.
+zsh_dir() {
+  local dir=''
+
+  if [[ -f "$DOTVERSE/zsh/.zshrc" ]]; then
+    dir="$(sed -n "s/^export[[:space:]]\{1,\}ZSH=//p" "$DOTVERSE/zsh/.zshrc" | tr -d "\"'")"
+    dir="${dir%%$'\n'*}"
+    dir="${dir/#\~/$HOME}"
+    dir="${dir//\$\{HOME\}/$HOME}"
+    dir="${dir//\$HOME/$HOME}"
+  fi
+  [[ "$dir" == /* ]] || dir="$HOME/.oh-my-zsh"
+  printf '%s' "$dir"
+}
+
+# Counts as installed only if the marker file exists, so an interrupted clone is
+# noticed. Clones under a temporary name first to never leave one behind.
+ensure_clone() {
+  local name="$1" url="$2" dir="$3" marker="$4" error=''
+
+  if [[ -e "$dir/$marker" ]]; then
+    printf '    %s✓%s %s already installed\n' "$GREEN" "$RESET" "$name"
+    return 0
+  fi
+
+  if [[ -L "$dir" || (-e "$dir" && ! -d "$dir") ]] || [[ -d "$dir" && -n "$(ls -A "$dir")" ]]; then
+    error="$(short_path "$dir") exists but is incomplete. Move or delete it, then run ./install.sh again."
+  elif ! command -v git >/dev/null 2>&1; then
+    error='git is not installed'
+  else
+    printf '      downloading %s...\n' "$name"
+    CLONE_TMP="$dir.partial.$$"
+    if mkdir -p "$(dirname "$dir")" &&
+      GIT_TERMINAL_PROMPT=0 git clone --quiet "$url" "$CLONE_TMP" </dev/null &&
+      { [[ ! -d "$dir" ]] || rmdir "$dir"; } && mv "$CLONE_TMP" "$dir"; then
+      CLONE_TMP=''
+      printf '    %s✓%s %s installed\n' "$GREEN" "$RESET" "$name"
+      return 0
+    fi
+    rm -rf "$CLONE_TMP"
+    CLONE_TMP=''
+    error='download failed. Your links are fine; run ./install.sh again to retry.'
+  fi
+  printf '    %s!%s %s: %s\n' "$YELLOW" "$RESET" "$name" "$error"
+  FAILED=$((FAILED + 1))
+  return 1
+}
+
+install_zsh_plugins() {
+  local dir
+
+  dir="$(zsh_dir)"
+  printf '\n  %sZsh plugins%s\n' "$BOLD" "$RESET"
+  ensure_clone oh-my-zsh 'https://github.com/ohmyzsh/ohmyzsh.git' "$dir" oh-my-zsh.sh || return 0
+  ensure_clone zsh-autosuggestions 'https://github.com/zsh-users/zsh-autosuggestions.git' \
+    "$dir/custom/plugins/zsh-autosuggestions" zsh-autosuggestions.zsh || return 0
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-printf '\n'
-printf '  %sdotverse%s  setup\n' "$BOLD" "$RESET"
-printf '\n'
+main() {
+  local arg entry yes=false found=false
 
-# Deprecated cleanup
-if ((${#DEPRECATED_SYMLINKS[@]})); then
-  for entry in "${DEPRECATED_SYMLINKS[@]}"; do
-    cleanup_deprecated "${entry%%|*}" "${entry##*|}"
+  MODE=install
+  for arg in "$@"; do
+    case "$arg" in
+      -y|--yes) yes=true ;;
+      --unlink|--uninstall) MODE=unlink ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage >&2; die "unknown option: $arg" 2 ;;
+    esac
   done
-fi
 
-# Build list for current platform
-all_entries=("${SYMLINKS[@]}")
-case "$(uname -s)" in
-  Darwin) all_entries+=("${DARWIN_SYMLINKS[@]}" "${MACOS_SYMLINKS[@]}") ;;
-  Linux) all_entries+=("${DARWIN_SYMLINKS[@]}" "${LINUX_SYMLINKS[@]}") ;;
-  *) printf '  Skipping platform symlinks: unsupported platform (%s)\n\n' "$(uname -s)" >&2 ;;
-esac
+  DOTVERSE="${DOTVERSE:-$(script_dir)}"
+  [[ -d "$DOTVERSE" ]] || die "repo folder not found: $DOTVERSE"
+  DOTVERSE="$(cd "$DOTVERSE" && pwd)"
 
-pick_symlinks "${all_entries[@]}"
+  ENTRIES=("${SYMLINKS[@]}")
+  case "$(uname -s)" in
+    Darwin) ENTRIES+=("${MACOS_SYMLINKS[@]}") ;;
+    Linux) ENTRIES+=("${LINUX_SYMLINKS[@]}") ;;
+  esac
 
-if [[ "$_PICKER_CANCELLED" == true ]]; then
-  exit 0
-fi
+  for entry in "${ENTRIES[@]}"; do
+    if [[ -e "$DOTVERSE/${entry%%|*}" ]]; then found=true; fi
+  done
+  [[ "$found" == true ]] || die "no configs found in $DOTVERSE"
 
-if [[ ${#_SELECTED[@]} -eq 0 ]]; then
-  printf '%s\n\n' "  ${DIM}Nothing selected.${RESET}"
-  exit 0
-fi
+  trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 131' QUIT
+  trap 'exit 143' TERM
 
-if [[ "$MODE" == unlink ]]; then
-  printf '%s\n\n' "  ${BOLD}Removing managed symlinks${RESET}"
-  perform_selected_action unlink
+  load_rows
+  if [[ "$yes" != true ]]; then
+    if [[ ! -t 0 || ! -t 1 || "${TERM:-dumb}" == dumb ]]; then
+      die 'no interactive terminal; add --yes to apply to every config' 2
+    fi
+    if ! pick; then
+      printf '\n  Cancelled, nothing changed.\n\n'
+      exit 0
+    fi
+    count_rows
+    if ((SELECTABLE && !SELECTED)); then
+      printf '\n  Nothing selected, nothing changed.\n\n'
+      exit 0
+    fi
+  fi
+
+  apply
+  if [[ "$MODE" == install ]]; then
+    case "$(link_state "$DOTVERSE/zsh/.zshrc" "$HOME/.zshrc")" in
+      linked|inside) install_zsh_plugins ;;
+    esac
+  fi
   printf '\n'
-  printf '%s\n\n' "  ${GREEN}◆${RESET}  ${BOLD}Unlink complete!${RESET}"
-else
-  printf '%s\n\n' "  ${BOLD}Creating symlinks${RESET}"
-  perform_selected_action install
+  ((FAILED == 0)) || exit 1
+}
 
-  printf '\n'
-  printf '%s\n\n' "  ${BOLD}Zsh dependencies${RESET}"
-  setup_zsh_dependencies
-
-  printf '\n'
-  printf '%s\n\n' "  ${GREEN}◆${RESET}  ${BOLD}All done!${RESET}"
-fi
+# One line, so bash has read the whole file before anything runs.
+main "$@"; exit

@@ -21,14 +21,34 @@ Run the installer to choose configurations interactively:
 ./install.sh
 ```
 
-Use arrows or `j/k` to navigate, space to toggle, `a` for all/none, `m` to
-switch between install and unlink mode, Enter to confirm, and `q` to cancel.
-Unlink mode only removes symlinks that point to the expected file in this
-repository; foreign symlinks and regular files are preserved.
+Each row says what Enter will do to it.
 
-For scripted cleanup, use:
+| Key | Action |
+| --- | --- |
+| `↑` `↓` or `j` `k` | move |
+| `space` | select or deselect |
+| `a` | select all or none |
+| `m` | switch between install and unlink |
+| `enter` | apply |
+| `q`, `esc` or `ctrl-c` | cancel, nothing changes |
+
+The letter keys also work with a Thai keyboard layout.
+
+Installing never deletes or replaces a real file or folder. If one is in the
+way, it is kept and reported; move or delete it and run the installer again. A
+symlink that points somewhere else is replaced. Unlinking only removes symlinks
+to this repository's files.
+
+To apply to every config without the picker:
 ```
+./install.sh --yes
 ./install.sh --unlink --yes
+```
+
+After changing `install.sh`, run its tests. They use a temporary home folder and
+no network:
+```
+python3 test.py
 ```
 
 # CLI Packages
